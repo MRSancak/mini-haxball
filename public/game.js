@@ -119,6 +119,8 @@ function renderServers(list) {
     if (r.lock) h.append(mk('span', 'lock', '\uD83D\uDD12'));
     left.append(h, mk('div', 'st', phaseText(r)));
     if (r.own) left.append(mk('div', 'own', 'Kurucu: ' + r.own));
+    left.append(mk('div', 'own', r.n + 'v' + r.n));
+    left.append(mk('div', 'own', 'Kaleci eli: ' + (r.kh === false ? 'Kapalı' : 'Açık')));
     c.append(left, mk('div', 'cnt', r.count + '/' + r.max));
     const bar = mk('div', 'bar'); const fill = mk('i'); fill.style.width = (r.count / r.max * 100) + '%'; bar.append(fill);
     const b = mk('button', 'btn primary', r.count >= r.max ? 'DOLU' : 'KATIL');
@@ -135,20 +137,24 @@ function loadServers() {
 setInterval(loadServers, 2000);
 
 // sunucu kur (v1.2)
-const cMax = $('#cMax');
+const cMax = $('#cMax'), cMode = $('#cMode');
 function cMaxUpdate() {
+  const players = (parseInt(cMode.value, 10) === 11 ? 11 : 8) * 2;
+  cMax.min = players;
+  if (parseInt(cMax.value, 10) < players) cMax.value = players;
   const v = parseInt(cMax.value, 10) || 16;
   $('#cMaxTxt').textContent = v;
-  $('#cNote').textContent = '8v8 maç (16 oyuncu) + ' + (v - 16) + ' taraftar';
+  $('#cNote').textContent = (players / 2) + 'v' + (players / 2) + ' maç (' + players + ' oyuncu) + ' + (v - players) + ' taraftar';
 }
 cMax.addEventListener('input', cMaxUpdate);
+cMode.addEventListener('change', cMaxUpdate);
 $('#btnCreate').addEventListener('click', () => show('create'));
 $('#btnCreateBack').addEventListener('click', () => show('servers'));
 $('#createForm').addEventListener('submit', (e) => {
   e.preventDefault();
   const name = $('#cName').value.trim();
   if (!name) { toast('Sunucu ismi gerekli'); return; }
-  connect({ t: 'create', name, max: parseInt(cMax.value, 10) || 16, pass: $('#cPass').value, pname: profile.name, num: profile.num });
+  connect({ t: 'create', name, mode: parseInt(cMode.value, 10) === 11 ? 11 : 8, max: parseInt(cMax.value, 10) || 16, pass: $('#cPass').value, keeperHands: $('#cKeeperHands').checked, pname: profile.name, num: profile.num });
 });
 
 // parola penceresi
@@ -194,6 +200,7 @@ function connect(first) {
 function closeWs() {
   if (ws) { const s = ws; ws = null; try { s.close(); } catch (e) { /* yoksay */ } }
   joined = false; st = null; snapCur = snapPrev = null; lobbyOpen = false;
+  $('#numberModal').classList.add('hidden');
   resetFans();
 }
 function leaveRoom() { closeWs(); keys.clear(); lastKey = ''; show('servers'); }
@@ -201,12 +208,30 @@ $('#btnLeave').addEventListener('click', leaveRoom);
 $('#btnExit').addEventListener('click', leaveRoom);
 $('#btnLobby').addEventListener('click', () => { lobbyOpen = true; keys.clear(); pushInput(); updateView(); });
 $('#btnCloseLobby').addEventListener('click', () => { lobbyOpen = false; updateView(); });
+$('#btnNumber').addEventListener('click', () => {
+  if (!st) return;
+  const mine = st.players.find((p) => p.id === me.id);
+  if (!mine) return;
+  $('#numberInput').value = mine.u;
+  $('#numberModal').classList.remove('hidden');
+  setTimeout(() => $('#numberInput').focus(), 30);
+});
+$('#numberCancel').addEventListener('click', () => $('#numberModal').classList.add('hidden'));
+$('#numberForm').addEventListener('submit', (e) => {
+  e.preventDefault();
+  send({ t: 'number', num: parseInt($('#numberInput').value, 10) });
+  $('#numberModal').classList.add('hidden');
+});
 
 function onMsg(m) {
   switch (m.t) {
     case 'hi':
       me.id = m.id; cfg = m.cfg; forms = m.forms; joined = true; lastStats = null; setPanel(false);
       $('#lobbyTitle').textContent = m.room;
+      const keeperHint = cfg.KEEPER_HANDS === false
+        ? 'Kaleci eliyle top alma kapalı'
+        : 'Kaleci tut: <b>F / Sağ tık</b>';
+      $('#controlHint').innerHTML = 'Hareket: <b>WASD / Oklar</b> &bull; Şut: <b>Boşluk / X / Sol tık</b> (basılı tut = güç) &bull; Falso: <b>Q yukarı / E aşağı</b> &bull; ' + keeperHint + ' &bull; Koşu: <b>Shift</b> &bull; İstatistik: <b>Tab</b> (basılı tut)';
       for (const c of ctrl) c.fillForms();
       resize();
       break;
@@ -377,6 +402,11 @@ function onState(m) {
   const mine = m.players.find((p) => p.id === me.id);
   me.team = mine ? mine.tm : -1;
   me.slot = mine ? mine.sl : -1;
+  if (mine) {
+    profile.num = mine.u;
+    inNum.value = mine.u;
+    try { localStorage.setItem('mf_profile', JSON.stringify(profile)); } catch (e) { /* yoksay */ }
+  }
   pinfo.clear();
   for (const p of m.players) if (p.tm >= 0) pinfo.set(p.id, { color: m.teams[p.tm].c, num: p.u, name: p.n, team: p.tm });
 
@@ -409,6 +439,7 @@ function updateView() {
   scr.lobby.classList.toggle('hidden', !showLobby);
   scr.game.classList.toggle('hidden', ph === 'lobby');
   $('#btnCloseLobby').classList.toggle('hidden', ph === 'lobby');
+  $('#btnNumber').classList.toggle('hidden', ph === 'lobby' || ph === 'end' || me.slot < 0);
   if (showLobby) renderLobby();
   updateFanBar();
   if (!scr.game.classList.contains('hidden')) resize();
@@ -783,7 +814,7 @@ function updateFanBar() {
 }
 function updateTouchUi() {
   $('#touch').classList.toggle('hidden', !(('ontouchstart' in window) || navigator.maxTouchPoints > 0) || me.slot < 0);
-  $('#tHold').classList.toggle('hidden', me.slot !== 0);
+  $('#tHold').classList.toggle('hidden', me.slot !== 0 || !cfg || cfg.KEEPER_HANDS === false);
   $('#stamWrap').classList.toggle('hidden', me.slot < 0);
 }
 
@@ -817,6 +848,7 @@ const joy = { x: 0, y: 0, id: -1 };
 let kickKey = false, sprintKey = false, touchKick = false, touchSprint = false, lastKey = '';
 let grabKey = false, mouseKick = false, mouseGrab = false, touchHold = false;
 const KMAP = { ArrowUp: 'u', KeyW: 'u', ArrowDown: 'd', KeyS: 'd', ArrowLeft: 'l', KeyA: 'l', ArrowRight: 'r', KeyD: 'r' };
+let curveUpKey = false, curveDownKey = false;
 
 function inGameView() { return joined && st && st.ph !== 'lobby' && scr.lobby.classList.contains('hidden') && !scr.game.classList.contains('hidden'); }
 
@@ -824,11 +856,13 @@ function pushInput() {
   let dx = (keys.has('r') ? 1 : 0) - (keys.has('l') ? 1 : 0);
   let dy = (keys.has('d') ? 1 : 0) - (keys.has('u') ? 1 : 0);
   if (joy.id !== -1) { dx = joy.x; dy = joy.y; }
-  const s = (sprintKey || touchSprint) ? 1 : 0, k = (kickKey || touchKick || mouseKick) ? 1 : 0, g = (grabKey || mouseGrab || touchHold) ? 1 : 0;
-  const key = dx + ',' + dy + ',' + s + ',' + k + ',' + g;
+  const s = (sprintKey || touchSprint) ? 1 : 0, k = (kickKey || touchKick || mouseKick) ? 1 : 0;
+  const g = cfg && cfg.KEEPER_HANDS !== false ? ((grabKey || mouseGrab || touchHold) ? 1 : 0) : 0;
+  const q = curveUpKey ? 1 : 0, e = curveDownKey ? 1 : 0;
+  const key = dx + ',' + dy + ',' + s + ',' + k + ',' + g + ',' + q + ',' + e;
   if (key === lastKey) return;
   lastKey = key;
-  send({ t: 'in', dx, dy, s, k, g });
+  send({ t: 'in', dx, dy, s, k, g, q, e });
 }
 
 window.addEventListener('keydown', (e) => {
@@ -840,7 +874,9 @@ window.addEventListener('keydown', (e) => {
   else if (e.code === 'Tab') setPanel(true);
   else if (e.code === 'Space' || e.code === 'KeyX' || e.code === 'KeyK') kickKey = true;
   else if (e.code === 'ShiftLeft' || e.code === 'ShiftRight' || e.code === 'KeyC') sprintKey = true;
-  else if (e.code === 'KeyE' || e.code === 'KeyF') grabKey = true;
+  else if (e.code === 'KeyQ') curveUpKey = true;
+  else if (e.code === 'KeyE') curveDownKey = true;
+  else if (e.code === 'KeyF' && cfg && cfg.KEEPER_HANDS !== false) grabKey = true;
   else return;
   e.preventDefault();
   pushInput();
@@ -851,18 +887,20 @@ window.addEventListener('keyup', (e) => {
   else if (e.code === 'Tab') { setPanel(false); e.preventDefault(); }
   else if (e.code === 'Space' || e.code === 'KeyX' || e.code === 'KeyK') kickKey = false;
   else if (e.code === 'ShiftLeft' || e.code === 'ShiftRight' || e.code === 'KeyC') sprintKey = false;
-  else if (e.code === 'KeyE' || e.code === 'KeyF') grabKey = false;
+  else if (e.code === 'KeyQ') curveUpKey = false;
+  else if (e.code === 'KeyE') curveDownKey = false;
+  else if (e.code === 'KeyF') grabKey = false;
   else return;
   pushInput();
 });
-window.addEventListener('blur', () => { keys.clear(); kickKey = sprintKey = grabKey = mouseKick = mouseGrab = false; pushInput(); });
+window.addEventListener('blur', () => { keys.clear(); kickKey = sprintKey = grabKey = mouseKick = mouseGrab = curveUpKey = curveDownKey = false; pushInput(); });
 
 // fare (v1.2): sol tık = şut, sağ tık = kaleci topu tutar
 scr.game.addEventListener('pointerdown', (e) => {
   if (e.pointerType !== 'mouse' || !inGameView()) return;
   if (e.target.closest && e.target.closest('button,input,select,#statsPanel,#end')) return;
   if (e.button === 0) mouseKick = true;
-  else if (e.button === 2) mouseGrab = true;
+  else if (e.button === 2 && cfg && cfg.KEEPER_HANDS !== false) mouseGrab = true;
   else return;
   e.preventDefault();
   pushInput();

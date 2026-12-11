@@ -1,6 +1,6 @@
 'use strict';
 /**
- * SoccerOnline v1.3 — oyun sunucusu
+ * SoccerOnline v1.4 — oyun sunucusu
  * Tek bağımlılık: ws. Statik dosyalar (gzip'li) + WebSocket oyun odaları.
  */
 const http = require('http');
@@ -282,7 +282,9 @@ class Room {
     opts = opts || {};
     this.id = id;
     this.name = opts.name || 'Sunucu ' + id;
-    this.max = clampInt(opts.max, MIN_MAX, MAX_MAX, DEFAULT_MAX);
+    this.n = opts.mode === 11 ? 11 : 8;
+    const minCapacity = Math.max(MIN_MAX, this.n * 2);
+    this.max = clampInt(opts.max, minCapacity, MAX_MAX, Math.max(DEFAULT_MAX, minCapacity));
     this.passHash = null;
     this.setPass(opts.pass);
     this.ownerId = null;
@@ -290,7 +292,7 @@ class Room {
     this.banned = new Map();
     this.holder = null;
     this.dead = false;
-    this.n = opts.mode === 11 ? 11 : 8;                         // takım başına oyuncu (v1.3: 11v11)
+    this.keeperHands = opts.keeperHands !== false;
     this.cfg = this.n === 11 ? CFG11 : CFG;
     this.forms = this.n === 11 ? FORMATIONS11 : FORMATIONS;
     this.defForm = this.n === 11 ? '4-4-2' : '3-3-1';
@@ -302,7 +304,7 @@ class Room {
     for (const x of [0, this.cfg.W]) for (const y of [cy - hg, cy + hg]) {
       this.posts.push({ x, y, vx: 0, vy: 0, r: this.cfg.POST, im: 0 });
     }
-    this.ball = { x: this.cfg.W / 2, y: this.cfg.H / 2, vx: 0, vy: 0, r: this.cfg.BR, im: B.im };
+    this.ball = { x: this.cfg.W / 2, y: this.cfg.H / 2, vx: 0, vy: 0, curve: 0, r: this.cfg.BR, im: B.im };
     this.resetAll();
   }
 
@@ -322,7 +324,7 @@ class Room {
     this.simTime = 0;
     this.timer = 0;
     for (const t of this.teams) t.ready = false;
-    this.ball.x = this.cfg.W / 2; this.ball.y = this.cfg.H / 2; this.ball.vx = 0; this.ball.vy = 0;
+    this.ball.x = this.cfg.W / 2; this.ball.y = this.cfg.H / 2; this.ball.vx = 0; this.ball.vy = 0; this.ball.curve = 0;
     if (!silent) this.pushState();
   }
 
@@ -354,25 +356,25 @@ class Room {
     const teams = this.teams.map((t) => ({ n: t.name, c: t.color, f: t.formation, cap: t.captain, rd: t.ready, sl: t.slots }));
     const players = [];
     for (const c of this.clients.values()) players.push({ id: c.id, n: c.name, u: c.num, tm: c.team, sl: c.slot, ft: c.fan, v: c.acct ? 1 : 0 });
-    return JSON.stringify({ t: 'state', ph: this.phase, sc: this.score, teams, players, goals: this.goals, own: this.ownerId, lock: !!this.passHash, max: this.max });
+    return JSON.stringify({ t: 'state', ph: this.phase, sc: this.score, teams, players, goals: this.goals, own: this.ownerId, lock: !!this.passHash, max: this.max, kh: this.keeperHands });
   }
   pushState() { this.broadcast(this.stateMsg()); }
   info() {
     const o = this.clients.get(this.ownerId);
-    return { id: this.id, name: this.name, count: this.clients.size, max: this.max, n: this.n, lock: !!this.passHash, own: o ? o.name : '', ph: this.phase, sc: this.score, left: Math.ceil(this.matchTime || 0) };
+    return { id: this.id, name: this.name, count: this.clients.size, max: this.max, n: this.n, lock: !!this.passHash, own: o ? o.name : '', ph: this.phase, sc: this.score, left: Math.ceil(this.matchTime || 0), kh: this.keeperHands };
   }
 
   // ---- oyuncular
   addClient(ws, name, number, ip, acct) {
     const c = {
-      id: ++Room.nextId, ws, name, num: number, team: -1, slot: -1, takenAt: 0, ip: ip || '', acct: !!acct, fan: -1, lastSay: 0,
-      inp: { dx: 0, dy: 0, s: false, k: false, g: false },
+      id: ++Room.nextId, ws, name, num: this.availableNumber(number), team: -1, slot: -1, takenAt: 0, ip: ip || '', acct: !!acct, fan: -1, lastSay: 0,
+      inp: { dx: 0, dy: 0, s: false, k: false, g: false, q: false, e: false },
       e: { x: 0, y: 0, vx: 0, vy: 0, r: this.cfg.R, im: P.im, charge: 0, holding: false, pending: null, kickCd: 0, stam: 1, tired: false, sp: 0,
         fx: 1, fy: 0, hold: false, holdT: 0, grabCd: 0, px: 0 },
     };
     this.clients.set(c.id, c);
     if (this.ownerId == null && !this.fixed) this.ownerId = c.id;
-    this.send(c, JSON.stringify({ t: 'hi', id: c.id, room: this.name, cfg: this.cfg, forms: this.forms, max: this.max }));
+    this.send(c, JSON.stringify({ t: 'hi', id: c.id, room: this.name, cfg: { ...this.cfg, KEEPER_HANDS: this.keeperHands }, forms: this.forms, max: this.max }));
     this.pushState();
     this.send(c, this.statsMsg());
     return c;
@@ -389,6 +391,36 @@ class Room {
     }
     if (this.ownerId === c.id) this.ownerId = this.clients.keys().next().value;
     this.pushState();
+  }
+
+  availableNumber(requested, exceptId) {
+    const used = new Set();
+    for (const c of this.clients.values()) if (c.id !== exceptId) used.add(c.num);
+    for (let offset = 0; offset < 99; offset++) {
+      const number = ((requested - 1 + offset) % 99) + 1;
+      if (!used.has(number)) return number;
+    }
+    return requested;
+  }
+
+  setNumber(c, requested) {
+    if (!Number.isInteger(requested) || requested < 1 || requested > 99) {
+      this.send(c, JSON.stringify({ t: 'err', m: 'Forma numarası 1-99 arasında olmalı' }));
+      return;
+    }
+    if (this.phase === 'lobby' || this.phase === 'end') {
+      this.send(c, JSON.stringify({ t: 'err', m: 'Forma numarası maç sırasında değiştirilebilir' }));
+      return;
+    }
+    c.num = this.availableNumber(requested, c.id);
+    this.send(c, JSON.stringify({
+      t: 'info',
+      m: c.num === requested ? 'Forma numaran #' + c.num + ' oldu' : 'Numara dolu, #' + c.num + ' atandı',
+    }));
+    const stats = this.stats.pl.get(c.id);
+    if (stats) stats.u = c.num;
+    this.pushState();
+    this.broadcast(this.statsMsg());
   }
 
   freeSlot(c) {
@@ -421,7 +453,7 @@ class Room {
     t.slots[slot] = c.id;
     c.team = team; c.slot = slot; c.takenAt = Date.now() + Math.random();
     if (t.captain == null) { t.captain = c.id; t.ready = false; }
-    c.inp = { dx: 0, dy: 0, s: false, k: false, g: false };
+    c.inp = { dx: 0, dy: 0, s: false, k: false, g: false, q: false, e: false };
     this.placeEnt(c);
     this.pushState();
   }
@@ -466,10 +498,11 @@ class Room {
         const i = c.inp;
         i.dx = Math.max(-1, Math.min(1, num(m.dx)));
         i.dy = Math.max(-1, Math.min(1, num(m.dy)));
-        i.s = !!m.s; i.k = !!m.k; i.g = !!m.g;
+        i.s = !!m.s; i.k = !!m.k; i.g = !!m.g; i.q = !!m.q; i.e = !!m.e;
         break;
       }
       case 'kick': this.kickPlayer(c, m.id); break;
+      case 'number': this.setNumber(c, m.num); break;
       case 'setpass': this.ownerPass(c, m.v); break;
       case 'support': {
         const v = m.v === 0 || m.v === 1 ? m.v : -1;
@@ -528,7 +561,7 @@ class Room {
   resetPositions() {
     for (const c of this.clients.values()) this.placeEnt(c);
     const b = this.ball;
-    b.x = this.cfg.W / 2; b.y = this.cfg.H / 2; b.vx = 0; b.vy = 0;
+    b.x = this.cfg.W / 2; b.y = this.cfg.H / 2; b.vx = 0; b.vy = 0; b.curve = 0;
     this.touches = [];
     this.stats.kick = null;
   }
@@ -561,7 +594,7 @@ class Room {
   pst(id, name, num, team) {
     let s = this.stats.pl.get(id);
     if (!s) { s = { id, n: name, u: num, tm: team, g: 0, a: 0, sh: 0, sot: 0, pa: 0, pk: 0 }; this.stats.pl.set(id, s); }
-    s.tm = team;
+    s.n = name; s.u = num; s.tm = team;
     return s;
   }
 
@@ -626,6 +659,7 @@ class Room {
     const str = (3 + 8 * e.pending.p) * SHOT_BOOST;
     b.vx = b.vx * 0.3 + nx * str;
     b.vy = b.vy * 0.3 + ny * str;
+    b.curve = c.inp.q === c.inp.e ? 0 : c.inp.q ? -0.045 : 0.045;
     e.kickCd = 10;
     this.touch(c);
     this.registerKick(c);
@@ -656,11 +690,13 @@ class Room {
     e.hold = false; e.holdT = 0; e.grabCd = 90; e.kickCd = 10; e.charge = 0;
     if (this.holder === c) this.holder = null;
     b.vx = fx * str; b.vy = fy * str;
+    b.curve = c.inp.q === c.inp.e ? 0 : c.inp.q ? -0.045 : 0.045;
     this.touch(c);
     this.registerKick(c);
   }
 
   keeperStep(c, frozen) {
+    if (!this.keeperHands) return;
     const e = c.e, b = this.ball;
     if (e.grabCd > 0) e.grabCd--;
     if (e.hold) {
@@ -674,7 +710,7 @@ class Room {
     if (Math.hypot(b.x - e.x, b.y - e.y) > this.cfg.KRING + b.r) return;
     e.hold = true; e.holdT = HOLD_SECONDS * HZ; e.pending = null;
     this.holder = c;
-    b.vx = 0; b.vy = 0;
+    b.vx = 0; b.vy = 0; b.curve = 0;
     this.touch(c);
   }
 
@@ -722,6 +758,9 @@ class Room {
 
     const b = this.ball;
     if (!this.holder) {
+      b.vy += b.curve;
+      b.curve *= 0.99;
+      if (Math.abs(b.curve) < 0.0005) b.curve = 0;
       b.x += b.vx; b.y += b.vy;
       b.vx *= B.damp; b.vy *= B.damp;
       if (Math.abs(b.vx) < 0.005) b.vx = 0;
@@ -948,7 +987,7 @@ function start(port) {
           if (mine >= 3) return fail('En fazla 3 sunucu kurabilirsin');
           const sname = clean(m.name, 24);
           if (!sname) return fail('Sunucu ismi gerekli');
-          room = createRoom({ name: sname, max: m.max, pass: m.pass, ip });
+          room = createRoom({ name: sname, mode: m.mode === 11 ? 11 : 8, max: m.max, pass: m.pass, keeperHands: m.keeperHands !== false, ip });
           client = room.addClient(ws, pname, pnum, ip, !!au);
         }
         return;
@@ -979,7 +1018,7 @@ function start(port) {
     }
   }, 25000);
 
-  server.listen(port, () => console.log('SoccerOnline v1.3 hazır: http://localhost:' + server.address().port));
+  server.listen(port, () => console.log('SoccerOnline v1.4 hazır: http://localhost:' + server.address().port));
   return { server, wss, stop() { clearInterval(loop); clearInterval(hb); wss.close(); server.close(); } };
 }
 
